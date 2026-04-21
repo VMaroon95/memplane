@@ -13,6 +13,9 @@
 ///   # List recent savepoints:
 ///   memplane savepoints
 ///
+///   # Show the Context Heatmap (hottest savepoints by access-weighted decay):
+///   memplane heatmap
+///
 /// Environment:
 ///   MEMPLANE_LOG   tracing filter, e.g. "debug" or "memplane=trace" (default: info)
 use anyhow::Result;
@@ -28,7 +31,7 @@ mod undo;
 #[command(
     name = "memplane",
     about = "Developer Flight Recorder — transparent MCP proxy with undo",
-    version = "0.1.0",
+    version = "1.0.0",
     long_about = None,
 )]
 struct Cli {
@@ -64,6 +67,17 @@ enum Commands {
         #[arg(short, long, default_value = "10")]
         limit: usize,
     },
+
+    /// Show the Context Heatmap — savepoints ranked by access-weighted relevance
+    ///
+    /// Score formula:  e^(-λt) × (1 + ln(1 + access_count))
+    /// Half-life = 24 h for zero-access savepoints; frequently-retrieved
+    /// entries stay "hot" indefinitely (Core Truth effect).
+    Heatmap {
+        /// How many entries to show
+        #[arg(short, long, default_value = "15")]
+        limit: usize,
+    },
 }
 
 #[tokio::main]
@@ -88,6 +102,9 @@ async fn main() -> Result<()> {
         }
         Commands::Savepoints { limit } => {
             undo::list_savepoints(limit).await?;
+        }
+        Commands::Heatmap { limit } => {
+            undo::show_heatmap(limit).await?;
         }
     }
 

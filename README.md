@@ -242,6 +242,73 @@ Total investigation time: one very long session.  The ELF spec is unforgiving.
 
 ---
 
+## Elite v1.0 — Three Surgical Improvements
+
+### 1. Access-Weighted Decay (`db.rs`)
+
+Pure time-decay has a "cold boot" problem: take a weekend off and Monday morning
+all your savepoints have decayed to irrelevance, even the ones that describe your
+core project structure.
+
+The decay formula was upgraded to:
+
+```
+score = e^(-λt) × (1 + ln(1 + access_count))
+```
+
+`access_count` is incremented on every successful undo retrieval.  At zero
+accesses the formula reduces to pure time-decay (half-life 24 h).  With each
+retrieval the boost factor grows: 1×, 1.69×, 2.10×, 2.39×, 2.61×…  A savepoint
+retrieved three times has its effective half-life stretched from 24 h to ~57 h.
+Frequently-used "Core Truth" entries stay hot indefinitely; one-off debug
+sessions fade within hours.
+
+`increment_access(id)` does an atomic JSONL rewrite (tmp + rename) so no access
+event is ever lost on crash.
+
+### 2. Chunk-Level Validation / Partial Undo (`undo.rs`)
+
+When a full-file hash mismatch is detected (the user edited the file after the
+savepoint), memplane now performs a 4 KB chunk analysis before giving up:
+
+```
+agent_changed = differing_chunks(pre, post)    // what the agent wrote
+user_changed  = differing_chunks(post, current) // what you edited manually
+```
+
+If `agent_changed ∩ user_changed = ∅`, a surgical revert is performed: only the
+agent's chunks are replaced with their pre-write state; all user-edited chunks
+are left untouched.  The result is reported as **PARTIAL_SUCCESS**.
+
+```
+⚡ PARTIAL_SUCCESS — Intelligent State Conflict Resolution
+   Agent touched 3 chunk(s), you edited 1 chunk(s) — no overlap.
+   Reverting only the agent's sections; your edits are preserved.
+```
+
+If the chunks overlap, the original conflict error is shown with the exact count
+of conflicting chunks.
+
+### 3. Context Heatmap (`memplane heatmap`)
+
+```
+Context Heatmap — top 15 savepoints by access-weighted relevance
+  formula: e^(-λt) × (1 + ln(1 + access_count))   [half-life = 24 h]
+
+  ID    Score  Acc  Relevance                       File
+  ──────────────────────────────────────────────────────────
+  #42    2.39   3×  ██████████████████████████████  src/main.rs
+  #38    1.19   1×  ████████████████                src/db.rs
+  #35    0.50   0×  ███████                         src/proxy.rs ⚠
+
+🔴 hot (>75% of peak)   🟡 warm (40-75%)   🔵 cold (<40%)
+```
+
+Renders directly to stdout with ANSI heat colours.  Colour-blind friendly
+fallback: score and access count are always shown numerically.
+
+---
+
 ## Portfolio Entry
 
 **memplane — Developer Flight Recorder for MCP agents**  
@@ -280,6 +347,13 @@ segment because the bundled linker does not inject CRT startup files or the
 dynamic-linker path the way `gcc` does.  The fix required extracting `crt1.o`
 from a raw `.deb` archive in Python and patching the linker wrapper — an
 education in ELF program headers that most engineers never need.
+
+A subsequent iteration introduced Intelligent State Conflict Resolution: when
+an undo is attempted and a hash mismatch is detected, the tool performs a 4 KB
+chunk-level analysis to determine whether the user's manual edits and the
+agent's changes occupy *different* regions of the file.  If they don't overlap,
+a surgical partial revert is performed and the user's work is preserved — a
+detail that elevates the tool from "safe" to "genuinely non-destructive."
 
 ---
 

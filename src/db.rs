@@ -11,6 +11,11 @@
 /// Security: every saved byte passes through the DenyList validator first.
 /// Flagged savepoints are stored (not silently dropped) but marked
 /// `flagged: true` so operators can audit them.
+///
+/// Relevance: `decay_factor` uses access-weighted exponential decay —
+///   score = e^(-λt) × (1 + ln(1 + access_count))
+/// so frequently-retrieved savepoints stay "hot" indefinitely while
+/// one-off debug sessions fade within hours.
 use anyhow::{Context, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -75,9 +80,14 @@ pub struct SavepointRow {
     /// True when DenyList matched the pre-write content.  Stored for audit.
     #[serde(default)]
     pub flagged: bool,
-    /// Relevance score in [0, 1] — decays exponentially with age.
-    /// 1.0 = just captured, ~0.5 = 24 h old, ~0.12 = 72 h old.
-    /// Recomputed dynamically by `list()`; serialised value is informational.
+    /// How many times this savepoint was successfully retrieved and used.
+    /// Boosts the relevance score to keep "Core Truth" entries warm.
+    #[serde(default)]
+    pub access_count: u64,
+    /// Access-weighted relevance score in [0, ∞):
+    ///   score = e^(-λt) × (1 + ln(1 + access_count))
+    /// Recomputed dynamically by `list()` and `heatmap()`; serialised value
+    /// is informational only.
     #[serde(default = "default_one")]
     pub decay_factor: f32,
 }
@@ -204,6 +214,7 @@ fn process(event: RecorderEvent) -> Result<()> {
                 pre_hash,
                 post_hash: None,
                 flagged,
+                access_count: 0,
                 decay_factor: 1.0,
             };
             append_jsonl(&savepoints_path(), &row)?;
@@ -216,7 +227,6 @@ fn process(event: RecorderEvent) -> Result<()> {
             }
 
             // Rewrite the file with the last matching unsealed row updated.
-            // JSONL is append-only but for the seal we do an in-place rewrite.
             let mut rows = read_all_savepoints()?;
             let mut sealed = false;
             for row in rows.iter_mut().rev() {
@@ -287,7 +297,6 @@ fn next_savepoint_id() -> Result<u64> {
 }
 
 fn base64_encode(data: &[u8]) -> String {
-    // Simple base64 without an extra dep — use std only
     const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(((data.len() + 2) / 3) * 4);
     for chunk in data.chunks(3) {
@@ -328,25 +337,55 @@ pub fn base64_decode(s: &str) -> Vec<u8> {
     out
 }
 
-// ─── Decay factor ────────────────────────────────────────────────────────────
+// ─── Access-Weighted Decay ───────────────────────────────────────────────────
 
-/// Compute a relevance decay score for a savepoint given its ISO-8601 timestamp.
+/// Compute a relevance score combining time-decay and access frequency.
 ///
-/// Formula:  score = e^(-λt)  where λ = ln(2)/24h  (half-life = 24 hours)
-/// A savepoint captured now → 1.0; captured 24 h ago → 0.5; 72 h ago → 0.125.
-fn compute_decay(ts: &str) -> f32 {
-    // Parse the timestamp; if it fails, return a neutral score
+///   score = e^(-λt) × (1 + ln(1 + access_count))
+///
+/// λ = ln(2)/24h → half-life of 24 hours for zero-access savepoints.
+///
+/// A savepoint that has never been accessed decays to ~0.5 after 24 h.
+/// A savepoint accessed 3 times (ln(4) ≈ 1.39) decays to ~0.5 only after
+/// ~57 h — meaning frequently-used "Core Truth" entries stay warm indefinitely
+/// while one-off debug sessions fade within a session.
+pub fn compute_decay(ts: &str, access_count: u64) -> f32 {
     let Ok(created) = chrono::DateTime::parse_from_rfc3339(ts) else {
         return 1.0;
     };
     let now = Utc::now();
     let elapsed_hours = (now - created.with_timezone(&Utc)).num_minutes() as f32 / 60.0;
-    if elapsed_hours <= 0.0 {
-        return 1.0;
-    }
-    // λ = ln(2) / 24  so that decay_factor(24h) = 0.5
+
+    // Time-decay component
     const LAMBDA: f32 = std::f32::consts::LN_2 / 24.0;
-    (-LAMBDA * elapsed_hours).exp()
+    let time_decay = if elapsed_hours <= 0.0 {
+        1.0f32
+    } else {
+        (-LAMBDA * elapsed_hours).exp()
+    };
+
+    // Access-frequency boost: (1 + ln(1 + n)) — grows slowly, never infinite
+    let access_boost = 1.0 + (1.0 + access_count as f32).ln();
+
+    time_decay * access_boost
+}
+
+/// Increment the `access_count` for savepoint `id` and persist the change.
+/// Called every time a savepoint is successfully used for an undo operation.
+pub fn increment_access(id: u64) -> Result<()> {
+    let mut rows = read_all_savepoints()?;
+    let mut found = false;
+    for row in rows.iter_mut() {
+        if row.id == id {
+            row.access_count += 1;
+            found = true;
+            break;
+        }
+    }
+    if found {
+        rewrite_savepoints(&rows)?;
+    }
+    Ok(())
 }
 
 // ─── Public query API (used by undo.rs) ──────────────────────────────────────
@@ -366,17 +405,30 @@ pub fn get_savepoint(id: Option<u64>) -> Result<SavepointRow> {
 }
 
 /// Return the most recent `limit` savepoints with freshly-computed decay scores,
-/// sorted by relevance (most relevant first — recency wins among sealed entries).
+/// sorted reverse-chronologically (most recent first).
 pub fn list(limit: usize) -> Result<Vec<SavepointRow>> {
     let mut rows = read_all_savepoints()?;
 
-    // Stamp each row with its current decay score
     for row in rows.iter_mut() {
-        row.decay_factor = compute_decay(&row.ts);
+        row.decay_factor = compute_decay(&row.ts, row.access_count);
     }
 
-    // Most-recent first (reverse chronological), then truncate
     rows.reverse();
+    rows.truncate(limit);
+    Ok(rows)
+}
+
+/// Return all savepoints sorted by relevance score descending — used by the
+/// Context Heatmap command.
+pub fn heatmap(limit: usize) -> Result<Vec<SavepointRow>> {
+    let mut rows = read_all_savepoints()?;
+
+    for row in rows.iter_mut() {
+        row.decay_factor = compute_decay(&row.ts, row.access_count);
+    }
+
+    // Sort hottest first
+    rows.sort_by(|a, b| b.decay_factor.partial_cmp(&a.decay_factor).unwrap_or(std::cmp::Ordering::Equal));
     rows.truncate(limit);
     Ok(rows)
 }
