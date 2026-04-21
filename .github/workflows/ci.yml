@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+jobs:
+  build-and-test:
+    name: Build + lint (musl)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable + musl target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+          components: clippy
+
+      - name: Install musl-tools
+        run: sudo apt-get install -y musl-tools
+
+      - name: Build (static musl)
+        run: cargo build --release --target x86_64-unknown-linux-musl
+
+      - name: Verify static linkage
+        run: |
+          ldd target/x86_64-unknown-linux-musl/release/memplane 2>&1 | grep -q "not a dynamic" \
+            && echo "✓ Static binary confirmed" \
+            || (echo "✗ Unexpected dynamic linkage" && exit 1)
+
+      - name: Version check
+        run: target/x86_64-unknown-linux-musl/release/memplane --version
+
+      - name: Clippy (no warnings)
+        run: cargo clippy --target x86_64-unknown-linux-musl -- -D warnings

@@ -1,1 +1,11 @@
 /target
+
+# compiled binary (built by CI, not committed to source)
+memplane
+
+# runtime data (lives in ~/.memplane/, never in the repo)
+*.db
+*.db-shm
+*.db-wal
+*.log
+*.jsonl.tmp

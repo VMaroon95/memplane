@@ -35,20 +35,54 @@ checksum-verified steps.
 
 ## Installation
 
+### Pre-built binaries (recommended)
+
+Every tagged release ships a fully static, distro-agnostic binary built by
+GitHub Actions.  No installer, no package manager, no shared libraries:
+
 ```bash
-# Build a fully static aarch64 binary (musl)
+# Linux aarch64 (Apple Silicon VMs, AWS Graviton, Raspberry Pi 5)
+curl -Lo memplane https://github.com/your-username/memplane/releases/latest/download/memplane-aarch64-linux
+sha256sum -c memplane-aarch64-linux.sha256   # verify before running
+chmod +x memplane && sudo mv memplane /usr/local/bin/
+
+# Linux x86_64 (Intel / AMD)
+curl -Lo memplane https://github.com/your-username/memplane/releases/latest/download/memplane-x86_64-linux
+chmod +x memplane && sudo mv memplane /usr/local/bin/
+```
+
+### Build from source
+
+The build is fully reproducible — given the same `Cargo.lock`, the same binary
+is produced on any machine with a Rust stable toolchain:
+
+```bash
+# Fully static aarch64 binary (musl — no libc dependency)
 cargo build --release --target aarch64-unknown-linux-musl
 
-# Or for x86_64
+# x86_64
 cargo build --release --target x86_64-unknown-linux-musl
 ```
 
-The resulting binary has **no shared-library dependencies**:
+The resulting binary has **no shared-library dependencies** and runs on any
+Linux kernel ≥ 3.2 without installing anything else:
 
 ```
 $ ldd target/aarch64-unknown-linux-musl/release/memplane
         not a dynamic executable
+$ file target/aarch64-unknown-linux-musl/release/memplane
+memplane: ELF 64-bit LSB executable, ARM aarch64, statically linked, stripped
 ```
+
+### CI / CD
+
+Every push runs `cargo build --release --target x86_64-unknown-linux-musl`
+followed by a static-linkage gate (`ldd … | grep "not a dynamic"`) and
+`cargo clippy -- -D warnings`.  Tagging `v*` triggers the release workflow,
+which cross-compiles for both `aarch64` and `x86_64`, attaches the binaries
+and their `sha256` checksums to a GitHub Release automatically.
+
+See [`.github/workflows/`](.github/workflows/) for the full pipeline.
 
 ---
 
